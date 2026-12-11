@@ -1,0 +1,2 @@
+# Bragi
+ Obsidian Speech Plugin
