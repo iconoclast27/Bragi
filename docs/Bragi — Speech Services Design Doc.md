@@ -153,6 +153,8 @@ The plugin encodes exactly two opinions per modality — *where inference runs* 
 ### Interaction settings
 
 ```yaml
+codeblocks: announce       # data.json top level: read | announce — the policy of §6.2 (off arm: "code block skipped")
+
 interaction:
   mode: ptt                # ptt | continuous (later)
   hotkey: Mod+Shift+B
@@ -180,7 +182,7 @@ Consumers hand Bragi raw Markdown. Kokoro will faithfully read your asterisks. T
 - Strip emphasis/bold/code markers, keep contents
 - Headings, strikethrough, table pipes → collapse pragmatically
 - Symbols: `→` → "to", `~` → "approximately", em-dash and currency handling
-- **Open question:** code *blocks* — read aloud, skip, or announce "code block omitted"? Parked until Huginn's reply style settles
+- **Code blocks — a configuration switch, two options only:** `read` (the block's contents are read aloud) or `announce` (the block is replaced by the literal "code block skipped"). No silent-skip third: a listener must never lose a block unknowing. Obsidian fences are often wrapper-rendered (codeblocks/callouts, diagrams) and may not be code at all, which is why the off arm announces rather than drops. Settings key `codeblocks: "read" | "announce"` (ruled 2026-12-11 — Appendix B)
 
 ### 6.3 Playback & Barge-in
 
@@ -266,7 +268,7 @@ Sequencing note: Bragi-before-capture remains deliberate — TTS is lower-risk, 
 3. ~~In-plugin Silero VAD feasibility~~ — *resolved:* worker-resident WASM VAD, single-threaded, arrives with the M1.5 worker core.
 4. **OpenAI-compat drift** — the lingua-franca adapters depend on imperfect server conformance; keep adapters tolerant, log mismatched shapes loudly.
 5. **Active-mic indicator for M4** — privacy trumps convenience; design the unmistakable "listening" UI before continuous mode, not during.
-6. **Code-block reading policy** in the sanitizer — undecided; revisit with Huginn's reply format in hand.
+6. ~~Code-block reading policy~~ — *resolved*: the configuration switch of §6.2 (`read` | `announce`).
 7. **Embedded STT latency on modest CPUs** — single-threaded WASM is the floor's honest cost; validated empirically at M2, mitigated by model-size dropdown.
 8. **Scope discipline** — Bragi converts word ↔ sound and has no opinions about the words. The mythology is the contract: ears and tongue in one body, memory in another, thought in a third — no organ becomes the brain twice.
 
@@ -283,3 +285,5 @@ This doc consolidates and supersedes:
 - *Heimdall & Bragi Split Design Doc* — the two-plugin split; its topology, VAD doctrine, sanitizer design, and API surface survive as internal module boundaries
 
 Decisions folded in from the consolidation discussion: one plugin (split retained as build-time escape hatch), Bragi as the family name for speech (Heimdall reserved for vision), external-candidates + embedded-floor engine model, device-agnostic configuration, in-process audio invariant, WASM-single-thread constraints, and the M1.5 worker-core milestone.
+
+Dated acts: 2026-12-11 — code-block policy ruled: two settings options, `read` / `announce` ("code block skipped"), no silent skip; Dan's word: "Wire two options switchable in settings, on = read code blocks / off = announce \"code block skipped\" (depending on wrappers, it might not actually be code in Obsidian)".
