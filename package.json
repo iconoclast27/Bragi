@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "node esbuild.config.mjs production",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "fixtures": "tsx src/fixtures/b-f01.ts && tsx src/fixtures/b-f02.ts && tsx src/fixtures/b-f03.ts && tsx src/fixtures/b-f04.ts && tsx src/fixtures/b-f05.ts && tsx src/fixtures/b-f06.ts"
   },
   "devDependencies": {
     "@types/node": "latest",
