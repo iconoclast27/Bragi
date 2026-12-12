@@ -1,0 +1,8 @@
+/* Bragi — speech plugin styles. Minimal surface for the v1 install. */
+.bragi-notice {
+    margin-bottom: 4px;
+}
+
+.bragi-settings-row {
+    margin-bottom: 12px;
+}

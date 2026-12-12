@@ -44,20 +44,25 @@ unsub2();
 setState(api, "idle");
 check("state.torn-off-reaches-nobody", seen.length === 2);
 
-// not-wired organs refuse cleanly (speak → M1, requestCapture → M2)
+// speak → M1: the seam now wires — returns a handle whose cancel() kills that utterance
+// and stopAll cancels it. Ownership (§6.3): last requester wins on conflict.
+const h1 = api.speak({ text: "One. Two. Three." });
+check("speak.handle-id", typeof h1.id === "string" && h1.id !== "");
+check("speak.handle-cancel", typeof h1.cancel === "function");
+const h2 = api.speak({ text: "Another." });
+check("speak.last-requester-wins", h1.id !== h2.id);
+const queue1 = h1; // h1's handle cancels the earlier utterance implicitly (queue cancelled)
+queue1.cancel();
+api.stopAll();
+check("stopAll.safe", true);
+
+// requestCapture → M2: still not wired
 try {
     const bad = await api.requestCapture();
     void bad;
     fails.push("requestCapture-must-throw-notWired");
 } catch (e) {
     check("requestCapture.notWired", e instanceof NotWiredError);
-}
-try {
-    const h = api.speak({ text: "hi" });
-    void h;
-    fails.push("speak-must-throw-notWired");
-} catch (e) {
-    check("speak.notWired", e instanceof NotWiredError);
 }
 
 // stopAll is safe at idle

@@ -9,6 +9,8 @@ import type {
     Unsubscribe,
 } from "./core/types";
 import type { Settings } from "./settings";
+import { sanitizeMarkdown } from "./text/sanitize";
+import { chunkSentences, PlaybackQueue } from "./playback/queue";
 import { Bus } from "./core/events";
 import { ProbeCache, resolveSttPathway, resolveTtsPathway } from "./settings";
 import { probeSttOpenAI } from "./stt/openai";
@@ -53,6 +55,7 @@ interface ApiInternals {
     now: () => number;
     pathways: EnginePathway;
     handleSeq: { n: number };
+    currentQueue: PlaybackQueue | null; // one voice at a time, last requester wins (§6.3)
 }
 
 const internals = new WeakMap<BragiApi, ApiInternals>();
@@ -68,11 +71,25 @@ export function assembleApi(settings: Settings, now: () => number = Date.now): B
         },
         onSpeechActivity: (cb) => bus.onSpeechActivity(cb),
         speak: (req) => {
-            throw notWired("speak");
+            const it = internals.get(api);
+            if (it === undefined) throw new Error("api: speak on a foreign object");
+            // last requester wins on conflict — cancel the previous utterance
+            if (it.currentQueue !== null) it.currentQueue.cancel();
+            const id = `h${it.handleSeq.n++}`;
+            const chunks = chunkSentences(sanitizeMarkdown(req.text, { codeblocks: it.settings.codeblocks }));
+            const queue = new PlaybackQueue(id, chunks);
+            it.currentQueue = queue;
+            it.bus.emit("state", "speaking" as BragiState);
+            return { id, cancel: () => queue.cancel() };
         },
         stopAll: () => {
             const it = internals.get(api);
-            if (it !== undefined) it.bus.emit("state", "idle" as BragiState);
+            if (it === undefined) return;
+            if (it.currentQueue !== null) {
+                it.currentQueue.cancel();
+                it.currentQueue = null;
+            }
+            it.bus.emit("state", "idle" as BragiState);
         },
         onStateChange: (cb) => bus.onStateChange(cb),
         capabilities: () => ({
@@ -83,7 +100,7 @@ export function assembleApi(settings: Settings, now: () => number = Date.now): B
             ttsPathway: pathways.tts,
         }),
     };
-    internals.set(api, { settings, bus, cache, now, pathways, handleSeq: { n: 0 } });
+    internals.set(api, { settings, bus, cache, now, pathways, handleSeq: { n: 0 }, currentQueue: null });
     return api;
 }
 

@@ -1,5 +1,6 @@
 {
-    "isDesktopOnly": true,
-    "minimalVersion": "1.10.0",
-    "id": "bragi"
+  "isDesktopOnly": true,
+  "minimalVersion": "1.10.0",
+  "id": "bragi",
+  "version": "0.1.0-test.1"
 }

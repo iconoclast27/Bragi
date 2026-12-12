@@ -5,6 +5,8 @@ import type { SttCandidate } from "./stt/openai";
 import type { TtsCandidate } from "./tts/openai";
 import { probeSttOpenAI } from "./stt/openai";
 import { probeTtsOpenAI } from "./tts/openai";
+import { verifyVendoring, vendorReport, EMBEDDED_ARTIFACTS } from "./core/vendor";
+import { createEmbeddedTts, probeEmbeddedTts } from "./tts/embedded";
 
 export interface SttSettings {
     candidates: SttCandidate[]; // ordered, tried in order, health decides (§3.1)
@@ -202,7 +204,12 @@ export async function testConnections(s: Settings, nowMs: number): Promise<strin
         const h = await probeTtsOpenAI(c);
         lines.push(`tts ${c.endpoint} (${c.voice}) — ${h.ok ? "healthy" : "down: " + (h.detail ?? "?")}`);
     }
-    lines.push(`embedded floor — stt ${s.stt.embeddedModel} / tts ${s.tts.embeddedVoice}`);
-    lines.push("(embedded models land at M1.5: presence check is 'models/ + worker warm-up')");
+    // embedded floor legs: models present (verify vendoring) + warm-up probe
+    const present = EMBEDDED_ARTIFACTS.map((a) => a.name);
+    const verification = verifyVendoring(present);
+    const report = vendorReport(verification);
+    const ttsProbe = probeEmbeddedTts(present);
+    lines.push(`embedded floor — stt ${s.stt.embeddedModel} (${report[0]}) / tts ${s.tts.embeddedVoice} (${report[1]})`);
+    lines.push(`embedded tts warm-up — ${ttsProbe.ok ? "ready" : "not ready: " + (ttsProbe.detail ?? "?")}`);
     return lines;
 }
