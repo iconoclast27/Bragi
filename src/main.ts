@@ -8,6 +8,7 @@ import { synthesizeOpenAI } from "./tts/openai";
 import { createEmbeddedTts } from "./tts/embedded";
 import { EMBEDDED_ARTIFACTS } from "./core/vendor";
 import { verifyVendoring, vendorReport } from "./core/vendor";
+import { trace } from "./core/trace";
 
 // M1: read-aloud spine — settings load (normalized, §5), capability probes at load (§3.1),
 // codeblocks switch (§6.2, RULED), read-selection / read-note / stop-speaking (§9 M1).
@@ -18,9 +19,11 @@ export default class Bragi extends Plugin {
     activeAudioUrl: string | null = null;
 
     async onload(): Promise<void> {
+        trace("load", "begin");
         this.settings = normalizeSettings(await this.loadData());
         this.api = assembleApi(this.settings as Settings);
         refreshApi(this.api).catch(() => {});
+        trace("load", `settings normalized (codeblocks=${(this.settings as Settings).codeblocks}); api assembled`);
         void this.ensureModels();
         this.addSettingTab(new BragiSettingsTab(this.app, this));
         this.addCommand({
@@ -29,6 +32,7 @@ export default class Bragi extends Plugin {
             callback: () => {
                 void (async () => {
                     const lines = await testConnections(this.settings as Settings, Date.now());
+                    trace("test", `${lines.length} probe verdict lines`);
                     // the d.ts doesn't declare Notice as a Component; the runtime does accept it —
                     // community-documented addChild(new Notice(...)) pattern, cast carries that gap.
                     this.addChild(new Notice(lines.join("\n"), 15000) as unknown as Component);
@@ -56,6 +60,7 @@ export default class Bragi extends Plugin {
     }
 
     readSelection(): Promise<void> {
+        trace("read", "read-selection invoked");
         const leaf = this.app.workspace.activeLeaf;
         if (!leaf) { new Notice("No active leaf."); return Promise.resolve(); }
         const view = leaf.view;
@@ -67,6 +72,7 @@ export default class Bragi extends Plugin {
     }
 
     async readNote(): Promise<void> {
+        trace("read", "read-note invoked");
         const leaf = this.app.workspace.activeLeaf;
         if (!leaf) { new Notice("No active leaf."); return; }
         const view = leaf.view;
@@ -80,6 +86,7 @@ export default class Bragi extends Plugin {
     speakText(text: string): Promise<void> {
         const settings = this.settings as Settings;
         const spoken = sanitizeMarkdown(text, { codeblocks: settings.codeblocks });
+        trace("speak", `sanitized text: ${spoken.length} chars (codeblocks=${settings.codeblocks})`);
         if (this.api === null) { new Notice("Bragi: api not assembled."); return Promise.resolve(); }
         const handle = this.api.speak({ text: spoken });
         void handle;
@@ -93,6 +100,7 @@ export default class Bragi extends Plugin {
             const settings = this.settings as Settings;
             const cache = new ProbeCache();
             const verdict = await resolveTtsPathway(settings.tts, cache, Date.now());
+            trace("tts", `pathway=${verdict.pathway}${verdict.candidate !== undefined ? " (external candidate)" : " (embedded floor)"} — engine fired`);
             if (verdict.pathway === "external" && verdict.candidate !== undefined) {
                 try {
                     const audio = await synthesizeOpenAI(verdict.candidate as { endpoint: string; voice: string }, text);
@@ -134,6 +142,7 @@ export default class Bragi extends Plugin {
             };
             this.activeAudio = audio;
             this.activeAudioUrl = url;
+            trace("play", `audio element start (mime=${mime})`);
             void audio.play().catch((e) => {
                 new Notice("Bragi: audio could not be played — " + String(e));
                 URL.revokeObjectURL(url);
@@ -147,6 +156,7 @@ export default class Bragi extends Plugin {
 
     // cancel the active utterance: stop the element + revoke the URL (§6.3 ownership)
     stopPlayback(): void {
+        if (this.activeAudio !== null || this.activeAudioUrl !== null) trace("stop", "active utterance cancelled");
         if (this.activeAudio !== null) {
             try { this.activeAudio.pause(); } catch { /* already ended */ }
             try { this.activeAudio.currentTime = 0; } catch { /* already ended */ }
@@ -164,6 +174,7 @@ export default class Bragi extends Plugin {
         const present = EMBEDDED_ARTIFACTS.map((a) => a.name); // seam: presence reported at the verify step
         const verification = verifyVendoring(present);
         const report = vendorReport(verification);
+        trace("vendor", `verify seam fired (${present.length} declared artifacts)`);
         for (const line of report) console.log("bragi vendoring: " + line);
     }
 
@@ -173,6 +184,7 @@ export default class Bragi extends Plugin {
     }
 
     async onunload(): Promise<void> {
+        trace("unload", "stopPlayback + api.stopAll fired");
         this.stopPlayback();
         if (this.api !== null) this.api.stopAll();
     }

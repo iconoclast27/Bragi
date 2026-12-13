@@ -1,6 +1,6 @@
 {
   "name": "bragi",
-  "version": "0.1.0-test.1",
+  "version": "0.1.0-test.2",
   "description": "Bragi \u2014 Speech plugin for Obsidian (STT + TTS)",
   "main": "main.js",
   "type": "module",
