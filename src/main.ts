@@ -182,7 +182,15 @@ export default class Bragi extends Plugin {
     // silent skip). The ORT pair rides the same set — code asset, install-time like the weights.
     async ensureModels(): Promise<void> {
         const adapter = this.app.vault.adapter;
-        const modelsDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/models`;
+        const pluginDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+        const modelsDir = `${pluginDir}/models`;
+        // B14 (vendor folder territory before writes): folder beats precede every write,
+        // adapter mkdir inside try/catch — the declared shape stays honest; mkdir tolerates an
+        // existing folder (no throw on a present dir). Level order the writes need:
+        // plugin dir → models → models/whisper/models/kokoro/models/ort → models/kokoro/onnx.
+        for (const dir of [pluginDir, modelsDir, `${modelsDir}/whisper`, `${modelsDir}/kokoro`, `${modelsDir}/ort`, `${modelsDir}/kokoro/onnx`]) {
+            try { await adapter.mkdir(dir); } catch { /* existing dir — tolerate */ }
+        }
         for (const a of EMBEDDED_ARTIFACTS) {
             const path = `${modelsDir}/${a.name}`;
             try {

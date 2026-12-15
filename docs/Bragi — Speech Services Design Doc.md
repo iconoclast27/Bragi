@@ -280,6 +280,10 @@ Already running locally, assumed as external candidates where present: **Kokoro 
 
 ## Appendix B: Lineage
 
+2026-12-15 — B14/B15 (Dan's word: implement B14 and B15, with B13 in mind):
+- **B14 — vendor folder territory before writes (adapter family, docket HD16-style):** `ensureModels` (`src/main.ts`) grows the folder beat in the adapter idiom — plugin dir → `models` → `models/whisper`/`models/kokoro`/`models/ort` → `models/kokoro/onnx`, `adapter.mkdir` inside `try/catch` (mkdir tolerates an existing dir), declared shape honest. Fix ledged for the B13 failure: folder territory never made → writes landed 19 ENOENT lines; folder beats now precede every write.
+- **B15 — install-hook doctrine fiction (comment mine):** `src/core/vendor.ts:4` and `:63–64` claimed a "plugin install hook" that cannot exist (Obsidian installs the canonical set only; the only hook that has ever run is the plugin's own first-load leg, `ensureModels`, unawaited from `onload` at `src/main.ts:33`). Both comments re-anchored to the measured truth — no code implied.
+
 This doc consolidates and supersedes:
 - *Heimdall Speech Plugin Design Doc* — the original monolithic concept; its layered architecture survives as `core`/engine/API layering
 - *Heimdall & Bragi Split Design Doc* — the two-plugin split; its topology, VAD doctrine, sanitizer design, and API surface survive as internal module boundaries

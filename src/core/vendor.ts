@@ -1,7 +1,7 @@
 // core/vendor.ts — install-time model vendoring (§3.2, Blueprint §6).
 // Models are vendored at install time and live in `models/` — never runtime-fetched.
-// The plugin ships code + seam; the real download lands through the install-time step
-// (plugin install hook) and the first load; verify is fixture-decidable.
+// The plugin ships code + seam; the real download lands through the plugin's own first-load leg
+// (ensureModels, fired unawaited from onload — there is no plugin install hook); verify is fixture-decidable.
 
 // The vendored artifacts (weights must NOT be bundled — sync law).
 export interface VendoredArtifact {
@@ -61,7 +61,7 @@ export function verifyVendoring(presentNames: string[]): VendorVerification[] {
 }
 
 // The install-time trigger — given the plugin's `models/` dir, walks the artifacts, downloads any
-// that are absent, reports back. Browser-only: real download lives in the install hook.
+// that are absent, reports back. Browser-only: the real download lives in the plugin's own first-load leg.
 export function vendorReport(verification: VendorVerification[]): string[] {
     return verification.map((v) => `${v.name}: ${v.present ? "present" : "missing"} (≈${(v.bytesEstimated ?? 0) / 1_000_000} MB)`);
 }
