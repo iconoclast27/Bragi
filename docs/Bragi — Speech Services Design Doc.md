@@ -305,3 +305,11 @@ Dated acts: 2026-12-11 — code-block policy ruled: two settings options, `read`
 - **Name canon correction (measured):** the authored artifact names (`whisper-base-q8.onnx`, `kokoro-82m-q8.onnx`, `kokoro-82m-voices.json`) never existed on the HF graph; `EMBEDDED_ARTIFACTS` was rebuilt from the repo file receipts (`onnx-community/Kokoro-82M-v1.0-ONNX`: `onnx/model_quantized.onnx` + config/tokenizer set, `voices/<name>.bin` per voice; `onnx-community/whisper-base`: quantized encoder/decoder pair + tokenizer set). Fixture pins derive FROM the declared set, not remembered names (b-f17 re-anchor).
 - **B7 honesty fixes:** `read-selection` reads `view.editor.getSelection()` (shipped d.ts: `MarkdownView.editor: Editor` `obsidian.d.ts:6155`, `Editor.getSelection(): string` `:3693`) — the Notice-as-Component cast stays as the grounded gap it names.
 Fixtures re-anchored at b-f11/b-f12/b-f15/b-f17; machine line GREEN (typecheck exit 0; chain b-f01→b-f19, 17 fixtures). Real in-browser inference and audible playback stay smoke-owed: the machine line attests pure-logic shape only; the observable contracts (decodable 24 kHz WAV at the playback surface; non-empty text rows at the transcription surface) are smoke's.
+
+## Dated design update 2026-12-15 — B11(a) external-TTS probe (Kokoro running), smoke result mined
+
+Measured 2026-12-15 at the running Kokoro server (`127.0.0.1:8880`); small fixed payload, no large assets loaded:
+- `GET /v1/models` → HTTP 200; `tts-1`, `tts-1-hd`, `kokoro`, `gpt-4o-mini-tts`.
+- `POST /v1/audio/speech` (`model=tts-1`, `voice=af_heart`, `response_format=mp3`, `input="Smoke probe."`) → HTTP 200, 20,396 bytes; head `ID3`/`MPEG ADTS layer III 128 kbps, 24 kHz, Mono`.
+- Fits the external-TTS contract (`src/tts/openai.ts` / B12 sniff). Status: unexercised inside the plugin; not an audible-playback smoke PASS; no release act.
+- Embedded-floor leg remains FAILED — 69 `embedded tts failed` stacks, 52 `wasm` TypeErrors, 17 `DataCloneError`, final `t.load is not a function`; no probe verdict, no audible audio. B14/B15 vendor legs read GREEN. Smoke carrier is mined to the docket/design doc, not deleted by release.
