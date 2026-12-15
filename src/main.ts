@@ -2,8 +2,10 @@ import { Plugin, Notice, Component, PluginSettingTab, Setting, MarkdownView, Mar
 import type { BragiApi } from "./api";
 import type { Settings } from "./settings";
 import { normalizeSettings, testConnections, resolveTtsPathway, parseTtsCandidateLines, ProbeCache } from "./settings";
+import type { PathwayVerdict } from "./settings";
 import { assembleApi, refreshApi } from "./api";
 import { sanitizeMarkdown } from "./text/sanitize";
+import { chunkSentences, PlaybackQueue } from "./playback/queue";
 import { synthesizeOpenAI } from "./tts/openai";
 import type { TtsCandidate } from "./tts/openai";
 import { createEmbeddedTts } from "./tts/embedded";
@@ -107,28 +109,46 @@ export default class Bragi extends Plugin {
             const cache = new ProbeCache();
             const verdict = await resolveTtsPathway(settings.tts, cache, Date.now());
             trace("tts", `pathway=${verdict.pathway}${verdict.candidate !== undefined ? " (external candidate)" : " (embedded floor)"} — engine fired`);
-            if (verdict.pathway === "external" && verdict.candidate !== undefined) {
-                try {
-                    const audio = await synthesizeOpenAI(verdict.candidate as { endpoint: string; voice: string }, text);
-                    this.playAudio(audio.bytes, audio.mime);
-                } catch (e) {
-                    new Notice("Bragi: TTS server down — voice not played.");
-                    console.error("tts send failed:", e);
-                }
-            } else {
-                // embedded floor (§3.1 invariant 4): external down ⇒ the vendored floor carries the utterance
-                const voice = (this.settings as Settings).tts.embeddedVoice;
-                const install = await this.getInstall(voice);
-                const engine = createEmbeddedTts(voice, install);
-                try {
-                    const audio = await engine.synthesize(text, voice);
-                    this.playAudio(audio.bytes, audio.mime);
-                } catch (e) {
-                    new Notice("Bragi: embedded floor unavailable — " + String(e));
-                    console.error("embedded tts failed:", e);
-                }
-            }
+            // M1 §6.3 (B7): the sentence-chunked queue — first chunk starts playback immediately,
+            // the remaining chunks play sequentially. No silent skip.
+            const queue = new PlaybackQueue("main", chunkSentences(text));
+            const first = queue.firstChunk();
+            if (first === null) return;
+            await this.speakChunk(first, verdict);
+            for (const chunk of queue.remaining()) await this.speakChunk(chunk, verdict);
         })();
+    }
+
+    // one chunk: external candidate (real fetch) or the embedded floor (vendored bytes);
+    // loud degrade per chunk.
+    async speakChunk(chunk: string, verdict: PathwayVerdict): Promise<void> {
+        if (verdict.pathway === "external" && verdict.candidate !== undefined) {
+            try {
+                const audio = await synthesizeOpenAI(verdict.candidate as { endpoint: string; voice: string }, chunk);
+                await this.playAudio(audio.bytes, audio.mime);
+                return;
+            } catch (e) {
+                new Notice("Bragi: TTS server down — voice not played.");
+                console.error("tts send failed:", e);
+                // external down ⇒ the vendored floor carries the chunk (§3.1 invariant 4)
+                await this.embeddedChunk(chunk);
+                return;
+            }
+        }
+        await this.embeddedChunk(chunk);
+    }
+
+    async embeddedChunk(chunk: string): Promise<void> {
+        const voice = (this.settings as Settings).tts.embeddedVoice;
+        const install = await this.getInstall(voice);
+        const engine = createEmbeddedTts(voice, install);
+        try {
+            const audio = await engine.synthesize(chunk, voice);
+            await this.playAudio(audio.bytes, audio.mime);
+        } catch (e) {
+            new Notice("Bragi: embedded floor unavailable — " + String(e));
+            console.error("embedded tts failed:", e);
+        }
     }
 
     // audio leg: <audio> element over fetched bytes (§6.3). The element is the ownership record;
@@ -188,10 +208,13 @@ export default class Bragi extends Plugin {
         // adapter mkdir inside try/catch — the declared shape stays honest; mkdir tolerates an
         // existing folder (no throw on a present dir). Level order the writes need:
         // plugin dir → models → models/whisper/models/kokoro/models/ort → models/kokoro/onnx.
-        for (const dir of [pluginDir, modelsDir, `${modelsDir}/whisper`, `${modelsDir}/kokoro`, `${modelsDir}/ort`, `${modelsDir}/kokoro/onnx`]) {
+        // the declared set includes the settings-selected voice .bin (voiceArtifact)
+        const voice = (this.settings as Settings).tts.embeddedVoice;
+        const declared = EMBEDDED_ARTIFACTS.concat([voiceArtifact(voice)]);
+        for (const dir of [pluginDir, modelsDir, `${modelsDir}/whisper`, `${modelsDir}/kokoro`, `${modelsDir}/ort`, `${modelsDir}/kokoro/onnx`, `${modelsDir}/kokoro/voices`]) {
             try { await adapter.mkdir(dir); } catch { /* existing dir — tolerate */ }
         }
-        for (const a of EMBEDDED_ARTIFACTS) {
+        for (const a of declared) {
             const path = `${modelsDir}/${a.name}`;
             try {
                 if (await adapter.exists(path)) continue;
@@ -204,14 +227,59 @@ export default class Bragi extends Plugin {
                 console.error("bragi vendoring:", a.name, String(e));
             }
         }
-        // completion guard: re-verify the WHOLE declared set after install
+        // completion guard: re-verify the WHOLE declared set after install — a loud verdict, never a hope
         const present: string[] = [];
-        for (const a of EMBEDDED_ARTIFACTS) {
+        for (const a of declared) {
             if (await adapter.exists(`${modelsDir}/${a.name}`)) present.push(a.name);
         }
-        const report = vendorReport(verifyVendoring(present));
-        trace("vendor", `verify seam fired (${present.length} of ${EMBEDDED_ARTIFACTS.length} declared present)`);
-        for (const line of report) console.log("bragi vendoring: " + line);
+        const missing = declared.filter((a) => !present.includes(a.name)).map((a) => a.name);
+        const lines = declared.map((a) => `${a.name}: ${present.includes(a.name) ? "present" : "missing"} (≈${Math.round(a.bytes / 1_000_000)} MB)`);
+        trace("vendor", `verify seam fired (${present.length} of ${declared.length} declared present) — ${missing.length === 0 ? "COMPLETE" : "INCOMPLETE"}`);
+        for (const line of lines) console.log("bragi vendoring: " + line);
+        if (missing.length === 0) {
+            new Notice("Bragi vendoring: COMPLETE — " + present.length + " of " + declared.length + " declared present.");
+        } else {
+            new Notice("Bragi vendoring: INCOMPLETE — missing: " + missing.join(", "));
+        }
+    }
+
+    // Force-reinstall + revendor of SELECTED packages (settings tab "Models" section) —
+    // re-fetch from the declared URL, overwrite the file, then re-verify the WHOLE declared set —
+    // a loud verdict, never a hope. Corruption-safe: fresh bytes ride the same path.
+    async revendor(selectedNames: string[]): Promise<void> {
+        const adapter = this.app.vault.adapter;
+        const pluginDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+        const modelsDir = `${pluginDir}/models`;
+        const voice = (this.settings as Settings).tts.embeddedVoice;
+        const declared = EMBEDDED_ARTIFACTS.concat([voiceArtifact(voice)]);
+        for (const name of selectedNames) {
+            const artifact = declared.find((a) => a.name === name);
+            if (artifact === undefined) continue;
+            const path = `${modelsDir}/${artifact.name}`;
+            try {
+                const resp = await fetch(artifact.url);
+                const bytes = await resp.arrayBuffer();
+                await adapter.writeBinary(path, bytes);
+                new Notice("Bragi: revendored " + artifact.name + " — fresh bytes.");
+            } catch (e) {
+                new Notice("Bragi: revendor failed for " + artifact.name + " — " + String(e));
+                console.error("bragi revendor:", artifact.name, String(e));
+            }
+        }
+        // re-verify the WHOLE declared set after revendor — a loud verdict, never a hope
+        const present: string[] = [];
+        for (const a of declared) {
+            if (await adapter.exists(`${modelsDir}/${a.name}`)) present.push(a.name);
+        }
+        const missing = declared.filter((a) => !present.includes(a.name)).map((a) => a.name);
+        const lines = declared.map((a) => `${a.name}: ${present.includes(a.name) ? "present" : "missing"} (≈${Math.round(a.bytes / 1_000_000)} MB)`);
+        trace("vendor", `revendor verify seam fired (${present.length} of ${declared.length} declared present) — ${missing.length === 0 ? "COMPLETE" : "INCOMPLETE"}`);
+        for (const line of lines) console.log("bragi vendoring: " + line);
+        if (missing.length === 0) {
+            new Notice("Bragi vendoring: COMPLETE — " + present.length + " of " + declared.length + " declared present.");
+        } else {
+            new Notice("Bragi vendoring: INCOMPLETE — missing: " + missing.join(", "));
+        }
     }
 
     // the floor's byte manifest, read once and cached (voice-selectable) — readBinary is the
@@ -278,6 +346,32 @@ class BragiSettingsTab extends PluginSettingTab {
                     await this.plugin.updateSettings({ codeblocks: v as "read" | "announce" });
                     this.display();
                 }));
+
+        // Models — re-vendor selected packages (force reinstall + revendor, corruption-safe).
+        // Checkbox rows (toggles) per artifact; the button forces fresh bytes from the declared URL,
+        // then re-verifies the WHOLE declared set with a loud verdict — never a hope.
+        const selected = new Set<string>();
+        const declared = EMBEDDED_ARTIFACTS.concat([voiceArtifact(s.tts.embeddedVoice)]);
+        for (const a of declared) selected.add(a.name);
+        new Setting(containerEl).setName("Models — re-vendor").setDesc("Force reinstall of the checked packages: fresh bytes from the declared URL, then re-verify the WHOLE declared set (COMPLETE / INCOMPLETE, loud).").setHeading();
+        for (const a of declared) {
+            new Setting(containerEl)
+                .setName(a.name)
+                .setDesc("≈" + Math.round(a.bytes / 1_000_000) + " MB")
+                .addToggle((t) => {
+                    t.setValue(selected.has(a.name));
+                    t.onChange((v: boolean) => {
+                        if (v) selected.add(a.name); else selected.delete(a.name);
+                    });
+                });
+        }
+        new Setting(containerEl)
+            .setName("Re-vendor")
+            .setDesc("Force reinstall: fresh bytes for the checked packages, re-verify, loud verdict.")
+            .addButton((b) => b.setButtonText("Re-vendor").onClick(() => {
+                void this.plugin.revendor(Array.from(selected));
+                this.display();
+            }));
 
         // B11(a) seat: candidates are configured from the surface, not hand-typed data.json.
         // Heading row first; textarea rows render under it. Write-back goes through updateSettings
