@@ -1,7 +1,7 @@
 {
     "id": "bragi",
     "name": "Bragi",
-    "version": "0.1.0-test.2",
+    "version": "0.1.0-test.3",
     "minAppVersion": "1.10.0",
     "description": "Speech services for Obsidian — speech-to-text and text-to-speech, local-first.",
     "author": "iconoclast27",

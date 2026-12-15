@@ -7,6 +7,7 @@ import { probeSttOpenAI } from "./stt/openai";
 import { probeTtsOpenAI } from "./tts/openai";
 import { verifyVendoring, vendorReport, EMBEDDED_ARTIFACTS } from "./core/vendor";
 import { createEmbeddedTts, probeEmbeddedTts } from "./tts/embedded";
+import type { EmbeddedInstall } from "./tts/embedded";
 
 export interface SttSettings {
     candidates: SttCandidate[]; // ordered, tried in order, health decides (§3.1)
@@ -133,6 +134,22 @@ export function serializeSettings(s: Settings): string {
     );
 }
 
+// Settings-tab seat (B11(a), 2026-12-14): candidates are configured from the surface, not hand-typed
+// JSON. Line format: `<endpoint> [voice]` — last-writer-wins on the line, blank lines ignored.
+export function parseTtsCandidateLines(raw: string): TtsCandidate[] {
+    const out: TtsCandidate[] = [];
+    for (const line of String(raw ?? "").split(/\r?\n/)) {
+        const t = line.trim();
+        if (t === "" || t.startsWith("#")) continue;
+        const parts = t.split(/\s+/);
+        if (parts.length < 2) continue;
+        const candidate: TtsCandidate = { endpoint: parts[0], voice: parts[1] };
+        if (parts.length >= 3) candidate.model = parts[2];
+        out.push(candidate);
+    }
+    return out;
+}
+
 // Lazy health with a short TTL (§3.1): probe at load, cache the verdict ~30–60 s, never block per
 // utterance. nowMs is a seam so fixtures can drive the clock without sleeping.
 export class ProbeCache {
@@ -193,7 +210,7 @@ export async function resolveTtsPathway(
 }
 
 // Mandatory "test connection" per engine (§5): silent misconfiguration is the #1 support headache.
-export async function testConnections(s: Settings, nowMs: number): Promise<string[]> {
+export async function testConnections(s: Settings, nowMs: number, install: EmbeddedInstall = { files: [], wasmPaths: { wasm: "", mjs: "" } }): Promise<string[]> {
     const cache = new ProbeCache();
     const lines: string[] = [];
     for (const c of s.stt.candidates) {
@@ -204,11 +221,14 @@ export async function testConnections(s: Settings, nowMs: number): Promise<strin
         const h = await probeTtsOpenAI(c);
         lines.push(`tts ${c.endpoint} (${c.voice}) — ${h.ok ? "healthy" : "down: " + (h.detail ?? "?")}`);
     }
-    // embedded floor legs: models present (verify vendoring) + warm-up probe
-    const present = EMBEDDED_ARTIFACTS.map((a) => a.name);
+    // embedded floor legs: models present measured against the install manifest (never all-declared
+    // laundered) + warm-up probe line. With no manifest supplied, the honest line says so.
+    const present = install.files.map((f) => f.path);
     const verification = verifyVendoring(present);
     const report = vendorReport(verification);
-    const ttsProbe = probeEmbeddedTts(present);
+    const ttsProbe = install.files.length === 0
+        ? { ok: false, detail: "install manifest not supplied" }
+        : probeEmbeddedTts(s.tts.embeddedVoice, install);
     lines.push(`embedded floor — stt ${s.stt.embeddedModel} (${report[0]}) / tts ${s.tts.embeddedVoice} (${report[1]})`);
     lines.push(`embedded tts warm-up — ${ttsProbe.ok ? "ready" : "not ready: " + (ttsProbe.detail ?? "?")}`);
     return lines;

@@ -1,14 +1,18 @@
-import { Plugin, Notice, Component, PluginSettingTab, Setting, MarkdownView, TFile, App } from "obsidian";
+import { Plugin, Notice, Component, PluginSettingTab, Setting, MarkdownView, MarkdownFileInfo, Editor, TFile, App } from "obsidian";
 import type { BragiApi } from "./api";
 import type { Settings } from "./settings";
-import { normalizeSettings, testConnections, resolveTtsPathway, ProbeCache } from "./settings";
+import { normalizeSettings, testConnections, resolveTtsPathway, parseTtsCandidateLines, ProbeCache } from "./settings";
 import { assembleApi, refreshApi } from "./api";
 import { sanitizeMarkdown } from "./text/sanitize";
 import { synthesizeOpenAI } from "./tts/openai";
+import type { TtsCandidate } from "./tts/openai";
 import { createEmbeddedTts } from "./tts/embedded";
+import type { EmbeddedInstall } from "./tts/embedded";
 import { EMBEDDED_ARTIFACTS } from "./core/vendor";
+import { voiceArtifact } from "./core/vendor";
 import { verifyVendoring, vendorReport } from "./core/vendor";
 import { trace } from "./core/trace";
+import type { ModelFile } from "./core/worker";
 
 // M1: read-aloud spine — settings load (normalized, §5), capability probes at load (§3.1),
 // codeblocks switch (§6.2, RULED), read-selection / read-note / stop-speaking (§9 M1).
@@ -17,6 +21,8 @@ export default class Bragi extends Plugin {
     api: BragiApi | null = null;
     activeAudio: HTMLAudioElement | null = null;
     activeAudioUrl: string | null = null;
+    install: EmbeddedInstall | null = null;
+    installVoice: string = "";
 
     async onload(): Promise<void> {
         trace("load", "begin");
@@ -31,7 +37,8 @@ export default class Bragi extends Plugin {
             name: "Bragi: test connection",
             callback: () => {
                 void (async () => {
-                    const lines = await testConnections(this.settings as Settings, Date.now());
+                    const install = await this.getInstall((this.settings as Settings).tts.embeddedVoice);
+                    const lines = await testConnections(this.settings as Settings, Date.now(), install);
                     trace("test", `${lines.length} probe verdict lines`);
                     // the d.ts doesn't declare Notice as a Component; the runtime does accept it —
                     // community-documented addChild(new Notice(...)) pattern, cast carries that gap.
@@ -65,8 +72,7 @@ export default class Bragi extends Plugin {
         if (!leaf) { new Notice("No active leaf."); return Promise.resolve(); }
         const view = leaf.view;
         if (!(view instanceof MarkdownView)) { new Notice("No Markdown view open."); return Promise.resolve(); }
-        const editor = view.editor as unknown as { getSelection?: () => string };
-        const selection = editor.getSelection?.() ?? "";
+        const selection = view.editor.getSelection();
         if (selection.trim() === "") { new Notice("No selection — selection is required."); return Promise.resolve(); }
         return this.speakText(selection);
     }
@@ -111,10 +117,11 @@ export default class Bragi extends Plugin {
                 }
             } else {
                 // embedded floor (§3.1 invariant 4): external down ⇒ the vendored floor carries the utterance
-                const present = EMBEDDED_ARTIFACTS.map((a) => a.name);
-                const engine = createEmbeddedTts(present);
+                const voice = (this.settings as Settings).tts.embeddedVoice;
+                const install = await this.getInstall(voice);
+                const engine = createEmbeddedTts(voice, install);
                 try {
-                    const audio = await engine.synthesize(text, (this.settings as Settings).tts.embeddedVoice);
+                    const audio = await engine.synthesize(text, voice);
                     this.playAudio(audio.bytes, audio.mime);
                 } catch (e) {
                     new Notice("Bragi: embedded floor unavailable — " + String(e));
@@ -170,12 +177,61 @@ export default class Bragi extends Plugin {
 
     // Install-time vendoring trigger (§3.2): models are verified present; if missing,
     // the plugin triggers the install-time step (loud notice, no silent skip).
+    // install-time vendoring (§3.2): presence is MEASURED at models/, missing artifacts download
+    // through this hook, failures are loud (vendored-assets law: whole declared set, notice, no
+    // silent skip). The ORT pair rides the same set — code asset, install-time like the weights.
     async ensureModels(): Promise<void> {
-        const present = EMBEDDED_ARTIFACTS.map((a) => a.name); // seam: presence reported at the verify step
-        const verification = verifyVendoring(present);
-        const report = vendorReport(verification);
-        trace("vendor", `verify seam fired (${present.length} declared artifacts)`);
+        const adapter = this.app.vault.adapter;
+        const modelsDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/models`;
+        for (const a of EMBEDDED_ARTIFACTS) {
+            const path = `${modelsDir}/${a.name}`;
+            try {
+                if (await adapter.exists(path)) continue;
+                const resp = await fetch(a.url);
+                const bytes = await resp.arrayBuffer();
+                await adapter.writeBinary(path, bytes);
+                new Notice("Bragi: vendored " + a.name + " (" + Math.round(a.bytes / 1_000_000) + " MB) — first-install download.");
+            } catch (e) {
+                new Notice("Bragi: vendoring failed for " + a.name + " — " + String(e));
+                console.error("bragi vendoring:", a.name, String(e));
+            }
+        }
+        // completion guard: re-verify the WHOLE declared set after install
+        const present: string[] = [];
+        for (const a of EMBEDDED_ARTIFACTS) {
+            if (await adapter.exists(`${modelsDir}/${a.name}`)) present.push(a.name);
+        }
+        const report = vendorReport(verifyVendoring(present));
+        trace("vendor", `verify seam fired (${present.length} of ${EMBEDDED_ARTIFACTS.length} declared present)`);
         for (const line of report) console.log("bragi vendoring: " + line);
+    }
+
+    // the floor's byte manifest, read once and cached (voice-selectable) — readBinary is the
+    // shipped adapter surface; bytes ride to the worker via postMessage (no runtime fetch).
+    async getInstall(voice: string): Promise<EmbeddedInstall> {
+        if (this.installVoice === voice && this.install !== null) return this.install;
+        const adapter = this.app.vault.adapter;
+        const modelsDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/models`;
+        const declared = EMBEDDED_ARTIFACTS.map((a) => a.name).concat([voiceArtifact(voice).name]);
+        const files: ModelFile[] = [];
+        let wasmUrl: { wasm: string; mjs: string } = { wasm: "", mjs: "" };
+        for (const name of declared) {
+            try {
+                const bytes = await adapter.readBinary(`${modelsDir}/${name}`);
+                files.push({ path: name, bytes });
+                if (name === "ort/ort-wasm-simd-threaded.jsep.wasm") {
+                    wasmUrl.wasm = URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }));
+                }
+                if (name === "ort/ort-wasm-simd-threaded.jsep.mjs") {
+                    wasmUrl.mjs = URL.createObjectURL(new Blob([bytes], { type: "text/javascript" }));
+                }
+            } catch (e) {
+                trace("vendor", `read miss: ${name} — not installed yet`);
+            }
+        }
+        this.install = { files, wasmPaths: wasmUrl };
+        this.installVoice = voice;
+        return this.install;
     }
 
     async updateSettings(patch: Partial<Settings>): Promise<void> {
@@ -214,5 +270,23 @@ class BragiSettingsTab extends PluginSettingTab {
                     await this.plugin.updateSettings({ codeblocks: v as "read" | "announce" });
                     this.display();
                 }));
+
+        // B11(a) seat: candidates are configured from the surface, not hand-typed data.json.
+        // Heading row first; textarea rows render under it. Write-back goes through updateSettings
+        // (normalizeSettings re-attests every field — the parse is the same seam fixtures drive).
+        new Setting(containerEl).setName("TTS servers").setDesc("").setHeading();
+        new Setting(containerEl)
+            .setName("OpenAI-compatible endpoints")
+            .setDesc("One per line: <endpoint> <voice> [model]. Tried in order; the embedded floor stands under all.")
+            .addTextArea((text) => {
+                text.setValue(s.tts.candidates.map((c) => [c.endpoint, c.voice, c.model ?? ""].join(" ").trim()).join("\n"));
+                text.setPlaceholder("");
+                text.onChange(async (v: string) => {
+                    await this.plugin.updateSettings({
+                        tts: { candidates: parseTtsCandidateLines(v), embeddedVoice: s.tts.embeddedVoice },
+                    });
+                    this.display();
+                });
+            });
     }
 }

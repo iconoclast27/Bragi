@@ -1,25 +1,46 @@
-// b-f12.ts — embedded-TTS shape (§6): text→AudioBytes behind the TtsEngine interface, faked WASM.
-import { createEmbeddedTts, probeEmbeddedTts, synthesizeEmbeddedTts } from "../tts/embedded";
+// b-f12.ts — embedded-TTS shape (§6): text→AudioBytes behind the TtsEngine interface over the
+// REAL worker contract (B11(b) re-anchor): manifest presence, payload decode (WAV at the engine
+// rate), loud throws. No faked WASM survives — under Node there is no Worker global, so the
+// shipped floor must THROW, never fabricate a payload (the old fake-floor checks are retired).
+import { createEmbeddedTts, probeEmbeddedTts, synthesizeEmbeddedTts, audioFromWorkerPayload, EmbeddedInstall } from "../tts/embedded";
+import { EMBEDDED_ARTIFACTS, voiceArtifact } from "../core/vendor";
+import type { ModelFile } from "../core/worker";
 
 const fails: string[] = [];
 const check = (name: string, cond: boolean) => { if (!cond) fails.push(name); };
 
-const full = ["whisper-base-q8.onnx", "kokoro-82m-q8.onnx", "kokoro-82m-voices.json"];
-const engine = createEmbeddedTts(full);
+const voice = "af_heart";
+const declared = EMBEDDED_ARTIFACTS.map((a) => a.name).concat([voiceArtifact(voice).name]);
+const full: EmbeddedInstall = {
+    files: declared.map((n): ModelFile => ({ path: n, bytes: new ArrayBuffer(8) })),
+    wasmPaths: { wasm: "blob:fixture/wasm", mjs: "blob:fixture/mjs" },
+};
+const engine = createEmbeddedTts(voice, full);
 check("engine.name", engine.name === "embedded-tts");
 check("engine.probe", (await engine.probe()).ok === true);
 check("engine.streaming", engine.supportsStreaming() === false);
-const out = await engine.synthesize("hello", "af_heart");
-check("engine.synthesize-mime", out.mime === "audio/mpeg");
-check("engine.synthesize-bytes", out.bytes.length > 0);
-// synthesize must not throw on a present-models fixture
+
+// payload decode: worker samples → AudioBytes, mime audio/wav (what B12's sniff measures)
+const samples = new Float32Array([0, 0.5, -1, 0.25]);
+const out = audioFromWorkerPayload({ samples, samplingRate: 24000 });
+check("payload.mime", out.mime === "audio/wav");
+check("payload.wav", out.bytes.length === 44 + samples.length * 2);
+try { audioFromWorkerPayload({ samples: "not-samples", samplingRate: 24000 }); fails.push("payload.reject-garbage"); } catch { check("payload.reject-garbage", true); }
+try { audioFromWorkerPayload({ samples }); fails.push("payload.reject-no-rate"); } catch { check("payload.reject-no-rate", true); }
+
+// probe degrades loudly on a partial manifest; synthesize throws before touching the wire
+const partial: EmbeddedInstall = { files: full.files.slice(1), wasmPaths: full.wasmPaths };
+check("probe.missing.ok", probeEmbeddedTts(voice, partial).ok === false);
 try {
-    await engine.synthesize("hello", "af_heart");
-    // (await already happened above; this is a re-assert of the same call shape)
-} catch { fails.push("engine.synthesize-threw-wrongly"); }
-// probe degrades loudly on missing models
-const partial = ["kokoro-82m-q8.onnx"];
-check("probe.missing.ok", (await createEmbeddedTts(partial).probe()).ok === false);
+    await synthesizeEmbeddedTts("hello", voice, partial);
+    fails.push("synthesize.throw-on-missing");
+} catch (e) { check("synthesize.throw-on-missing", String(e).includes("missing")); }
+
+// present manifest under Node: no Worker global ⇒ the floor throws; it never fabricates audio
+try {
+    await engine.synthesize("hello", voice);
+    fails.push("no-fabrication");
+} catch (e) { check("no-fabrication", String(e).includes("Worker") || String(e).includes("worker")); }
 
 if (fails.length > 0) {
     console.log(`RED b-f12: ${fails.join(", ")}`);
