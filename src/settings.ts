@@ -7,6 +7,7 @@ import { probeSttOpenAI } from "./stt/openai";
 import { probeTtsOpenAI } from "./tts/openai";
 import { verifyVendoring, vendorReport, EMBEDDED_ARTIFACTS } from "./core/vendor";
 import { createEmbeddedTts, probeEmbeddedTts } from "./tts/embedded";
+import { probeEmbeddedWorker } from "./core/worker";
 import type { EmbeddedInstall } from "./tts/embedded";
 
 export interface SttSettings {
@@ -230,6 +231,10 @@ export async function testConnections(s: Settings, nowMs: number, install: Embed
         ? { ok: false, detail: "install manifest not supplied" }
         : probeEmbeddedTts(s.tts.embeddedVoice, install);
     lines.push(`embedded floor — stt ${s.stt.embeddedModel} (${report[0]}) / tts ${s.tts.embeddedVoice} (${report[1]})`);
-    lines.push(`embedded tts warm-up — ${ttsProbe.ok ? "ready" : "not ready: " + (ttsProbe.detail ?? "?")}`);
+    // the warm-up line is the REAL live leg (observability gate: presence-attested lines do not
+    // grow ready shapes): bootstrap the blob worker, ask warmup, report what the port answers.
+    // Browser-only — under Node (fixtures) the bootstrap fails and the line says so, honestly.
+    const warm = ttsProbe.ok ? await probeEmbeddedWorker() : ttsProbe;
+    lines.push(`embedded tts warm-up — ${warm.ok ? "ready" : "not ready: " + (warm.detail ?? "?")}`);
     return lines;
 }

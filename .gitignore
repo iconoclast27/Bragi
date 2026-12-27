@@ -141,3 +141,7 @@ src/worker/generated/
 # OpenCode V2 local permission config — untracked by design; rules proposed by the
 # executor, Dan's word owed before this becomes tracked law.
 opencode.jsonc
+
+# Smoke carriers (Dan's word 2026-12-26): repo-root test schedule/report pair — gitignored by design.
+Bragi Test Schedule.md
+Bragi Test Report.md

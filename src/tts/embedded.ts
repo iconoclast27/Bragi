@@ -5,7 +5,7 @@
 // an audible RIFF-WAVE payload at the playback surface, 24 kHz PCM16 mono out of kokoro q8).
 import type { AudioBytes, TtsEngine } from "./types";
 import type { Health } from "../core/types";
-import { askWorker, bootstrapEmbeddedWorker, encodeWav, packWorkerRequest, ModelFile } from "../core/worker";
+import { askWorker, bootstrapEmbeddedWorker, encodeWav, packWorkerRequest, ModelFile, WorkerResponse } from "../core/worker";
 import { verifyVendoring } from "../core/vendor";
 import { EMBEDDED_ARTIFACTS } from "../core/vendor";
 import { voiceArtifact } from "../core/vendor";
@@ -45,26 +45,74 @@ export function audioFromWorkerPayload(payload: Record<string, unknown>): AudioB
 
 // Real leg: post → await worker → samples → RIFF WAV. Throws loudly on missing bytes or worker
 // error; never fakes a payload (fake seams are fixture territory and do not survive here).
+// B11(b) DataCloneError storm (measured 2026-12-15 smoke, release test.4: seventeen "DataCloneError
+// … postMessage … out of memory" rows): every chunk bootstrapped a FRESH worker AND re-posted the
+// WHOLE installed set (~255 MB — the whisper tree rides the STT need, not this one) — the blob-
+// worker structured-clone arena overflows. Two fixes at the wire: (1) the TTS manifest is the
+// kokoro/ + ort/ subset only (also removes the whisper/tokenizer.json-vs-kokoro/ basename collisions
+// at the entry's suffix walk); (2) ONE persistent worker per voice — bytes posted ONCE as a
+// warm-up message (entry.ts applies payload.files/wasmPaths before answering ready), later messages
+// carry no files. Worker error ⇒ the live cache is dropped and the next call re-bootstraps.
+const TTS_SUBSET_PREFIXES = ["kokoro/", "ort/"];
+
+function ttsSubsetFiles(files: ModelFile[], voice: string): ModelFile[] {
+    const voiceName = voiceArtifact(voice).name;
+    return files.filter((f) => TTS_SUBSET_PREFIXES.some((p) => f.path.startsWith(p)) || f.path === voiceName);
+}
+
+let liveWorker: Worker | null = null;
+let liveKey: string = "";
+
 export async function synthesizeEmbeddedTts(
     text: string,
     voice: string,
     install: EmbeddedInstall,
 ): Promise<AudioBytes> {
-    const missing = embeddedMissing(voice, install.files);
+    const subset = ttsSubsetFiles(install.files, voice);
+    const ttsDeclared = EMBEDDED_ARTIFACTS
+        .filter((a) => TTS_SUBSET_PREFIXES.some((p) => a.name.startsWith(p)))
+        .map((a) => a.name)
+        .concat([voiceArtifact(voice).name]);
+    const present = subset.map((f) => f.path);
+    const missing = ttsDeclared.filter((n) => present.indexOf(n) < 0);
     if (missing.length > 0) {
         throw new Error("embedded tts: vendored model missing — " + missing.join(", "));
     }
-    const worker = bootstrapEmbeddedWorker();
-    const req = packWorkerRequest("synthesize", {
-        text,
-        voice,
-        speed: 1,
-        dtype: "q8",
-        files: install.files,
-        wasmPaths: install.wasmPaths,
-    });
-    const resp = await askWorker(worker, req);
-    if (resp.type === "error") throw new Error("embedded tts: " + String(resp.payload.message));
+    let worker: Worker;
+    if (liveWorker !== null && liveKey === voice) {
+        worker = liveWorker;
+    } else {
+        worker = bootstrapEmbeddedWorker();
+        let warm: WorkerResponse;
+        try {
+            warm = await askWorker(worker, packWorkerRequest("warmup", { files: subset, wasmPaths: install.wasmPaths }));
+        } catch (e) {
+            liveWorker = null;
+            liveKey = "";
+            throw new Error("embedded tts: worker bootstrap failed — " + String(e));
+        }
+        if (warm.type === "error") {
+            liveWorker = null;
+            liveKey = "";
+            throw new Error("embedded tts: warm-up failed — " + String(warm.payload.message));
+        }
+        liveWorker = worker;
+        liveKey = voice;
+    }
+    let resp: WorkerResponse;
+    try {
+        resp = await askWorker(worker, packWorkerRequest("synthesize", { text, voice, speed: 1, dtype: "q8" }));
+    } catch (e) {
+        // port dead (error event) — drop the live cache so the next call re-bootstraps
+        liveWorker = null;
+        liveKey = "";
+        throw new Error("embedded tts: worker leg failed — " + String(e));
+    }
+    if (resp.type === "error") {
+        liveWorker = null;
+        liveKey = "";
+        throw new Error("embedded tts: " + String(resp.payload.message));
+    }
     return audioFromWorkerPayload(resp.payload);
 }
 

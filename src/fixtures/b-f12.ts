@@ -29,7 +29,12 @@ try { audioFromWorkerPayload({ samples: "not-samples", samplingRate: 24000 }); f
 try { audioFromWorkerPayload({ samples }); fails.push("payload.reject-no-rate"); } catch { check("payload.reject-no-rate", true); }
 
 // probe degrades loudly on a partial manifest; synthesize throws before touching the wire
-const partial: EmbeddedInstall = { files: full.files.slice(1), wasmPaths: full.wasmPaths };
+// (b-f12 re-anchored 2026-12-27 for the B11(b) slim-wire shape: the TTS leg needs the kokoro/ +
+// ort/ subset, so a whisper-only gap no longer blocks it — the drop must be a TTS-tree file)
+const partial: EmbeddedInstall = {
+    files: full.files.filter((f) => f.path !== "kokoro/onnx/model_quantized.onnx"),
+    wasmPaths: full.wasmPaths,
+};
 check("probe.missing.ok", probeEmbeddedTts(voice, partial).ok === false);
 try {
     await synthesizeEmbeddedTts("hello", voice, partial);

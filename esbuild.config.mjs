@@ -8,6 +8,18 @@ import fs from "node:fs";
 
 const prod = process.argv.includes("production");
 
+// B11(b) embedded-floor red — dated diagnosis 2026-12-27: Obsidian desktop (Electron) blob
+// workers expose the node globals, so transformers env.js `process?.release?.name === 'node'`
+// flips IS_NODE_ENV true INSIDE the worker; the vendor onnx.js then picks the onnxruntime-node
+// import — an empty placeholder in a browser-target bundle — and `env.backends.onnx` becomes
+// undefined, making the wasmPaths pin in the entry message throw `TypeError: ... (reading 'wasm')`
+// (smoke: 52 such stacks at plugin:bragi). The banner is the first statement of the worker
+// bundle, ahead of ALL module evaluation (entry.ts's own body is too late — its deps evaluate
+// first), and deletes `process` only inside Worker scopes whose release.name claims node.
+// Measured blast radius: every bare process.* read in the shipped bundle is typeof-guarded or
+// sits in the now-dead IS_NODE_ENV branch, so the delete is safe; prior art: vault-curate.
+const workerProcessPatch = "(function(){try{var s=typeof self!==\"undefined\"?self:null;var inWorker=s&&[\"DedicatedWorkerGlobalScope\",\"ServiceWorkerGlobalScope\",\"SharedWorkerGlobalScope\"].includes(s.constructor&&s.constructor.name);var p=typeof process!==\"undefined\"?process:null;if(inWorker&&p&&p.release&&p.release.name===\"node\"){delete globalThis.process}}catch(e){}})();";
+
 // --- context 1: the worker (kokoro-js + @huggingface/transformers web build, browser target) ---
 const workerCtx = await esbuild.context({
     entryPoints: ["src/worker/entry.ts"],
@@ -21,6 +33,7 @@ const workerCtx = await esbuild.context({
     sourcemap: false,
     minify: prod,
     logLevel: "info",
+    banner: { js: workerProcessPatch },
 });
 
 async function writeGenerated() {

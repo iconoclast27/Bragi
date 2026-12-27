@@ -23,6 +23,9 @@ export default class Bragi extends Plugin {
     api: BragiApi | null = null;
     activeAudio: HTMLAudioElement | null = null;
     activeAudioUrl: string | null = null;
+    // sequential playback (B11(a) 11.3 double-fire red): the running element's completion
+    // hook — playAudio awaits until onended/onerror; stopPlayback()/stopAll cancel it.
+    pendingPlaybackResolve: (() => void) | null = null;
     install: EmbeddedInstall | null = null;
     installVoice: string = "";
 
@@ -39,12 +42,21 @@ export default class Bragi extends Plugin {
             name: "Bragi: test connection",
             callback: () => {
                 void (async () => {
-                    const install = await this.getInstall((this.settings as Settings).tts.embeddedVoice);
-                    const lines = await testConnections(this.settings as Settings, Date.now(), install);
-                    trace("test", `${lines.length} probe verdict lines`);
-                    // the d.ts doesn't declare Notice as a Component; the runtime does accept it —
-                    // community-documented addChild(new Notice(...)) pattern, cast carries that gap.
-                    this.addChild(new Notice(lines.join("\n"), 15000) as unknown as Component);
+                    // loud at every step (11.2 red: the leg produced NO observable output — an
+                    // uncaught async throw rides the console invisible; entry beat + catch fix)
+                    try {
+                        trace("test", "test-connection begin");
+                        const install = await this.getInstall((this.settings as Settings).tts.embeddedVoice);
+                        const lines = await testConnections(this.settings as Settings, Date.now(), install);
+                        trace("test", `${lines.length} probe verdict lines`);
+                        // the d.ts doesn't declare Notice as a Component; the runtime does accept it —
+                        // community-documented addChild(new Notice(...)) pattern, cast carries that gap.
+                        this.addChild(new Notice(lines.join("\n"), 15000) as unknown as Component);
+                    } catch (e) {
+                        trace("test", "test-connection failed — " + String(e));
+                        new Notice("Bragi: test connection failed — " + String(e));
+                        console.error("test connection failed:", e);
+                    }
                 })();
             },
         });
@@ -153,37 +165,63 @@ export default class Bragi extends Plugin {
 
     // audio leg: <audio> element over fetched bytes (§6.3). The element is the ownership record;
     // the URL is revoked at onended, or when stopPlayback()/stopAll() cancels it.
-    playAudio(bytes: Uint8Array, mime: string): void {
-        try {
-            const blob = new Blob([bytes as unknown as BlobPart], { type: mime });
-            const url = URL.createObjectURL(blob);
-            const audio = new Audio();
-            audio.src = url;
-            audio.preload = "auto";
-            audio.onended = () => { URL.revokeObjectURL(url); this.activeAudio = null; this.activeAudioUrl = null; };
-            audio.onerror = () => {
-                URL.revokeObjectURL(url);
-                this.activeAudio = null;
-                this.activeAudioUrl = null;
-                new Notice("Bragi: playback failed — audio could not be decoded (mime: " + mime + ").");
-            };
-            this.activeAudio = audio;
-            this.activeAudioUrl = url;
-            trace("play", `audio element start (mime=${mime})`);
-            void audio.play().catch((e) => {
-                new Notice("Bragi: audio could not be played — " + String(e));
-                URL.revokeObjectURL(url);
-                this.activeAudio = null;
-                this.activeAudioUrl = null;
-            });
-        } catch (e) {
-            new Notice("Bragi: playback could not be started — " + String(e));
-        }
+    // B11(a) 11.3 red ("both sentences read SIMULTANEOUSLY"): the Promise holds until the element
+    // ENDS, so queue chunks play sequentially — first starts immediately, none overlap.
+    playAudio(bytes: Uint8Array, mime: string): Promise<void> {
+        return new Promise<void>((resolve) => {
+            try {
+                const blob = new Blob([bytes as unknown as BlobPart], { type: mime });
+                const url = URL.createObjectURL(blob);
+                const audio = new Audio();
+                audio.src = url;
+                audio.preload = "auto";
+                let finished = false;
+                const finish = (): void => {
+                    if (finished) return;
+                    finished = true;
+                    this.pendingPlaybackResolve = null;
+                    resolve();
+                };
+                audio.onended = () => {
+                    URL.revokeObjectURL(url);
+                    this.activeAudio = null;
+                    this.activeAudioUrl = null;
+                    finish();
+                };
+                audio.onerror = () => {
+                    URL.revokeObjectURL(url);
+                    this.activeAudio = null;
+                    this.activeAudioUrl = null;
+                    new Notice("Bragi: playback failed — audio could not be decoded (mime: " + mime + ").");
+                    finish();
+                };
+                this.activeAudio = audio;
+                this.activeAudioUrl = url;
+                this.pendingPlaybackResolve = finish;
+                trace("play", `audio element start (mime=${mime})`);
+                void audio.play().catch((e) => {
+                    new Notice("Bragi: audio could not be played — " + String(e));
+                    URL.revokeObjectURL(url);
+                    this.activeAudio = null;
+                    this.activeAudioUrl = null;
+                    finish();
+                });
+            } catch (e) {
+                new Notice("Bragi: playback could not be started — " + String(e));
+                resolve();
+            }
+        });
     }
 
-    // cancel the active utterance: stop the element + revoke the URL (§6.3 ownership)
+    // cancel the active utterance: stop the element + revoke the URL (§6.3 ownership).
+    // The pending-playback hold is released too, so the queue can process a stop and move on.
     stopPlayback(): void {
         if (this.activeAudio !== null || this.activeAudioUrl !== null) trace("stop", "active utterance cancelled");
+        if (this.pendingPlaybackResolve !== null) {
+            const finish = this.pendingPlaybackResolve;
+            this.pendingPlaybackResolve = null;
+            finish();
+        }
         if (this.activeAudio !== null) {
             try { this.activeAudio.pause(); } catch { /* already ended */ }
             try { this.activeAudio.currentTime = 0; } catch { /* already ended */ }

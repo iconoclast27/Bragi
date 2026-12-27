@@ -67,18 +67,25 @@ export function bootstrapEmbeddedWorker(): Worker {
 }
 
 // The worker handshake: post a packed request, await one response message, unpack.
-// Browser-only (Worker message events), smoke-owed.
+// Browser-only (Worker message events), smoke-owed. The request's own listeners are dropped
+// when they fire — B11(b) grows a PERSISTENT worker (one bootstrap per voice), so a long queue
+// must not accumulate message handlers on the same port (each later message would fire them all).
 export function askWorker(worker: Worker, request: WorkerRequest): Promise<WorkerResponse> {
-    const promise = new Promise<WorkerResponse>((resolve, reject) => {
-        worker.addEventListener("message", (event) => {
+    return new Promise<WorkerResponse>((resolve, reject) => {
+        const onMessage = (event: MessageEvent): void => {
+            try { worker.removeEventListener("message", onMessage); } catch { /* already gone */ }
+            try { worker.removeEventListener("error", onError); } catch { /* already gone */ }
             try { resolve(unpackWorkerResponse(event.data)); } catch (e) { reject(e); }
-        });
-        worker.addEventListener("error", (event) => {
+        };
+        const onError = (event: ErrorEvent): void => {
+            try { worker.removeEventListener("message", onMessage); } catch { /* already gone */ }
+            try { worker.removeEventListener("error", onError); } catch { /* already gone */ }
             reject(new Error("worker: runtime error — " + String(event.message ?? "unknown")));
-        });
+        };
+        worker.addEventListener("message", onMessage);
+        worker.addEventListener("error", onError);
+        worker.postMessage(request);
     });
-    worker.postMessage(request);
-    return promise;
 }
 
 // Raw samples → RIFF WAVE (PCM16 mono). Pure and fixture-decidable; the shipped embedded floor
