@@ -45,6 +45,67 @@ export function voiceArtifact(voice: string): VendoredArtifact {
     return { name: "kokoro/voices/" + voice + ".bin", bytes: 1_000_000, url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main/voices/" + voice + ".bin" };
 }
 
+// Content pins (B16, 2026-12-28 packet — mirror of Heimdall's HD14 law): intactness is SIZE +
+// MAGIC against raw receipts, never presence. HEAD receipts 2026-12-28 cross-checked byte-for-byte
+// against the smoke-vault vendor dir (all 20 present sizes equal). Trap law (Heimdall HD15 addendum):
+// sizes are RAW content-length at the effective URL — never a transfer size for another encoding.
+export const EXPECTED_SIZES: Record<string, number> = {
+    "whisper/encoder_model_quantized.onnx": 23_201_314,
+    "whisper/decoder_model_quantized.onnx": 53_310_178,
+    "whisper/config.json": 2_243,
+    "whisper/generation_config.json": 3_832,
+    "whisper/preprocessor_config.json": 339,
+    "whisper/tokenizer.json": 2_480_466,
+    "whisper/tokenizer_config.json": 282_682,
+    "whisper/vocab.json": 1_036_584,
+    "whisper/merges.txt": 493_869,
+    "whisper/normalizer.json": 52_666,
+    "whisper/added_tokens.json": 34_604,
+    "whisper/special_tokens_map.json": 2_194,
+    "whisper/quantize_config.json": 10_126,
+    "kokoro/config.json": 44,
+    "kokoro/onnx/model_quantized.onnx": 92_361_116,
+    "kokoro/tokenizer.json": 3_497,
+    "kokoro/tokenizer_config.json": 113,
+    "ort/ort-wasm-simd-threaded.jsep.wasm": 21_596_019,
+    "ort/ort-wasm-simd-threaded.jsep.mjs": 44_484,
+    // Voice pins: measured voices only — af_heart is the settings default, HEAD 2026-12-28.
+    "kokoro/voices/af_heart.bin": 522_240,
+};
+
+// Leading-bytes receipts (curl range GETs 2026-12-28): ONNX q8 pair both open 08 (07|09) 12 0d
+// "onnx.quantiza…" (protobuf version + producer fields); the ORT wasm opens with the wasm magic;
+// the ORT .mjs with "var ortWasmT…"; merges.txt with "#version"; JSON opens with '{'; voice .bin
+// is raw float bytes — NO magic exists, its intactness is size (pinned voices) or plausible range.
+export function isAssetIntact(name: string, bytes: Uint8Array): boolean {
+    const pin = EXPECTED_SIZES[name];
+    if (pin !== undefined && bytes.length !== pin) return false;
+    if (pin === undefined) {
+        // Unpinned voice .bin: name not in the receipts — degrade to a loud non-empty check, never a pass.
+        if (name.startsWith("kokoro/voices/") && name.endsWith(".bin")) return bytes.length > 100_000 && bytes.length < 2_000_000;
+        return false; // unpinned non-voice name: nothing declared — suspect, refresh
+    }
+    const at = (s: string): boolean => {
+        const b = new TextDecoder().decode(bytes.subarray(0, s.length));
+        return b === s;
+    };
+    if (name.endsWith(".wasm")) {
+        const magic = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        return magic.every((m, i) => bytes[i] === m);
+    }
+    if (name.endsWith(".onnx")) {
+        if (!(bytes[0] === 0x08 && (bytes[1] === 0x07 || bytes[1] === 0x09) && bytes[2] === 0x12 && bytes[3] === 0x0d)) return false;
+        // The producer field ("onnx.quantized…") opens at offset 4, after the protobuf tags.
+        const producer = new TextDecoder().decode(bytes.subarray(4, 17));
+        return producer === "onnx.quantiza";
+    }
+    if (name.endsWith(".json")) return bytes[0] === 0x7b; // '{'
+    if (name.endsWith(".mjs")) return at("var ortWasmT");
+    if (name.endsWith(".txt")) return at("#version");
+    if (name.endsWith(".bin")) return true; // voice float bytes: size pin above carried the verdict
+    return false;
+}
+
 // Verified-present shape — fixture-decidable. `readFromDir` is browser-only.
 export interface VendorVerification {
     name: string;

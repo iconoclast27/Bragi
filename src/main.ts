@@ -12,7 +12,7 @@ import { createEmbeddedTts } from "./tts/embedded";
 import type { EmbeddedInstall } from "./tts/embedded";
 import { EMBEDDED_ARTIFACTS } from "./core/vendor";
 import { voiceArtifact } from "./core/vendor";
-import { verifyVendoring, vendorReport } from "./core/vendor";
+import { verifyVendoring, vendorReport, isAssetIntact } from "./core/vendor";
 import { trace } from "./core/trace";
 import type { ModelFile } from "./core/worker";
 
@@ -252,30 +252,59 @@ export default class Bragi extends Plugin {
         for (const dir of [pluginDir, modelsDir, `${modelsDir}/whisper`, `${modelsDir}/kokoro`, `${modelsDir}/ort`, `${modelsDir}/kokoro/onnx`, `${modelsDir}/kokoro/voices`]) {
             try { await adapter.mkdir(dir); } catch { /* existing dir — tolerate */ }
         }
+        // B16 (2026-12-28 packet, mirror of HD14): present assets are read INTACT-OR-SUSPECT against
+        // the content pins (EXPECTED_SIZES raw receipts + magic), never presence-only. Suspects warn
+        // at detect (Notice + bounded vendor-suspect beat) and get refreshed — a corrupt asset is
+        // never treated as installed.
+        const suspects: string[] = [];
+        for (const a of declared) {
+            if (await adapter.exists(`${modelsDir}/${a.name}`)) {
+                let ok = false;
+                try {
+                    ok = isAssetIntact(a.name, new Uint8Array(await adapter.readBinary(`${modelsDir}/${a.name}`)));
+                } catch { ok = false; }
+                if (!ok) suspects.push(a.name);
+            }
+        }
+        if (suspects.length > 0) {
+            trace("vendor-suspect", `${suspects.length}/${declared.length} present assets corrupt or stale — refreshing`);
+            new Notice("Bragi: " + suspects.length + " vendored asset(s) corrupt or stale (detected) — refreshing: " + suspects.join(", "));
+        }
         for (const a of declared) {
             const path = `${modelsDir}/${a.name}`;
             try {
-                if (await adapter.exists(path)) continue;
+                const presentAsset = await adapter.exists(path);
+                if (presentAsset && !suspects.includes(a.name)) continue;
                 const resp = await fetch(a.url);
                 const bytes = await resp.arrayBuffer();
                 await adapter.writeBinary(path, bytes);
-                new Notice("Bragi: vendored " + a.name + " (" + Math.round(a.bytes / 1_000_000) + " MB) — first-install download.");
+                if (suspects.includes(a.name)) {
+                    new Notice("Bragi: refreshed " + a.name + " — fresh bytes (was corrupt/stale).");
+                } else {
+                    new Notice("Bragi: vendored " + a.name + " (" + Math.round(a.bytes / 1_000_000) + " MB) — first-install download.");
+                }
             } catch (e) {
                 new Notice("Bragi: vendoring failed for " + a.name + " — " + String(e));
                 console.error("bragi vendoring:", a.name, String(e));
             }
         }
-        // completion guard: re-verify the WHOLE declared set after install — a loud verdict, never a hope
-        const present: string[] = [];
+        // completion guard: re-verify the WHOLE declared set against the CONTENT pins after install
+        // — intact, not merely present (B16 law): a refreshed asset only counts when the fresh bytes pass.
+        const intact: string[] = [];
         for (const a of declared) {
-            if (await adapter.exists(`${modelsDir}/${a.name}`)) present.push(a.name);
+            const p = `${modelsDir}/${a.name}`;
+            let ok = false;
+            try {
+                if (await adapter.exists(p)) ok = isAssetIntact(a.name, new Uint8Array(await adapter.readBinary(p)));
+            } catch { ok = false; }
+            if (ok) intact.push(a.name);
         }
-        const missing = declared.filter((a) => !present.includes(a.name)).map((a) => a.name);
-        const lines = declared.map((a) => `${a.name}: ${present.includes(a.name) ? "present" : "missing"} (≈${Math.round(a.bytes / 1_000_000)} MB)`);
-        trace("vendor", `verify seam fired (${present.length} of ${declared.length} declared present) — ${missing.length === 0 ? "COMPLETE" : "INCOMPLETE"}`);
+        const missing = declared.filter((a) => !intact.includes(a.name)).map((a) => a.name);
+        const lines = declared.map((a) => `${a.name}: ${intact.includes(a.name) ? "intact" : "missing"} (≈${Math.round(a.bytes / 1_000_000)} MB)`);
+        trace("vendor", `verify seam fired (${intact.length} of ${declared.length} declared intact) — ${missing.length === 0 ? "COMPLETE" : "INCOMPLETE"}`);
         for (const line of lines) console.log("bragi vendoring: " + line);
         if (missing.length === 0) {
-            new Notice("Bragi vendoring: COMPLETE — " + present.length + " of " + declared.length + " declared present.");
+            new Notice("Bragi vendoring: COMPLETE — " + intact.length + " of " + declared.length + " declared intact.");
         } else {
             new Notice("Bragi vendoring: INCOMPLETE — missing: " + missing.join(", "));
         }
@@ -304,17 +333,23 @@ export default class Bragi extends Plugin {
                 console.error("bragi revendor:", artifact.name, String(e));
             }
         }
-        // re-verify the WHOLE declared set after revendor — a loud verdict, never a hope
-        const present: string[] = [];
+        // re-verify the WHOLE declared set after revendor — against the CONTENT pins (intact,
+        // never mere presence): fresh bytes only count when they pass size + magic.
+        const intact: string[] = [];
         for (const a of declared) {
-            if (await adapter.exists(`${modelsDir}/${a.name}`)) present.push(a.name);
+            const p = `${modelsDir}/${a.name}`;
+            let ok = false;
+            try {
+                if (await adapter.exists(p)) ok = isAssetIntact(a.name, new Uint8Array(await adapter.readBinary(p)));
+            } catch { ok = false; }
+            if (ok) intact.push(a.name);
         }
-        const missing = declared.filter((a) => !present.includes(a.name)).map((a) => a.name);
-        const lines = declared.map((a) => `${a.name}: ${present.includes(a.name) ? "present" : "missing"} (≈${Math.round(a.bytes / 1_000_000)} MB)`);
-        trace("vendor", `revendor verify seam fired (${present.length} of ${declared.length} declared present) — ${missing.length === 0 ? "COMPLETE" : "INCOMPLETE"}`);
+        const missing = declared.filter((a) => !intact.includes(a.name)).map((a) => a.name);
+        const lines = declared.map((a) => `${a.name}: ${intact.includes(a.name) ? "intact" : "missing"} (≈${Math.round(a.bytes / 1_000_000)} MB)`);
+        trace("vendor", `revendor verify seam fired (${intact.length} of ${declared.length} declared intact) — ${missing.length === 0 ? "COMPLETE" : "INCOMPLETE"}`);
         for (const line of lines) console.log("bragi vendoring: " + line);
         if (missing.length === 0) {
-            new Notice("Bragi vendoring: COMPLETE — " + present.length + " of " + declared.length + " declared present.");
+            new Notice("Bragi vendoring: COMPLETE — " + intact.length + " of " + declared.length + " declared intact.");
         } else {
             new Notice("Bragi vendoring: INCOMPLETE — missing: " + missing.join(", "));
         }
@@ -357,6 +392,28 @@ export default class Bragi extends Plugin {
         trace("unload", "stopPlayback + api.stopAll fired");
         this.stopPlayback();
         if (this.api !== null) this.api.stopAll();
+        // B16 (2026-12-28 packet): uninstall removal of vendor territory — the row's shape names
+        // onunload (Bragi HAS the lifecycle hook, unlike the Heimdall no-hook measurement).
+        // Removal is declared-set-only (adapter.remove per artifact + the settings-selected voice
+        // .bin, absence tolerated), then the models/ folder recursively — never a sweep outside
+        // models/. Consequence law: the next load's ensureModels completion guard re-installs the
+        // whole declared set — removal is safe because install is the inverse.
+        try {
+            const adapter = this.app.vault.adapter;
+            const pluginDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+            const modelsDir = `${pluginDir}/models`;
+            let voice = "af_heart";
+            try { voice = (this.settings as Settings).tts.embeddedVoice; } catch { /* settings already down — default declared name */ }
+            const declared = EMBEDDED_ARTIFACTS.concat([voiceArtifact(voice)]);
+            let removed = 0;
+            for (const a of declared) {
+                try { await adapter.remove(`${modelsDir}/${a.name}`); removed++; } catch { /* absent — tolerate */ }
+            }
+            try { await adapter.rmdir(modelsDir, true); } catch { /* already gone — tolerate */ }
+            trace("unload-purge", `vendor territory removed: ${removed} declared assets + models/ dir`);
+        } catch (e) {
+            trace("unload-purge", `removal failed: ${String(e).slice(0, 120)}`);
+        }
     }
 }
 
